@@ -1092,6 +1092,7 @@
 <button class="glossy-btn" style="margin-bottom: 20px;" onclick="sendReportToBot()">
   📤 Отправить данные выбранного дня Дотторе
 </button>
+<p id="report-status" role="status" hidden style="margin: 0 0 20px; color: #9E1938;"></p>
 
 <script>
   const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
@@ -1214,29 +1215,76 @@
     };
   }
 
-  let appStore = JSON.parse(localStorage.getItem("dottore_lab_store_v3")) || {
-    sleepStart: null,
-    cycleLength: 28,
-    days: {}
-  };
+  const STORE_KEY = "dottore_lab_store_v3";
+  let storageReadable = true;
+  let storageError = "";
+
+  function isRecord(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+  }
+
+  function showReportStatus(message) {
+    const status = document.getElementById("report-status");
+    status.textContent = message;
+    status.hidden = !message;
+  }
+
+  function loadStore() {
+    const empty = { sleepStart: null, cycleLength: 28, days: {} };
+    try {
+      const raw = localStorage.getItem(STORE_KEY);
+      if (raw === null) return empty;
+      const saved = JSON.parse(raw);
+      if (!isRecord(saved) || ("days" in saved && !isRecord(saved.days))) {
+        throw new Error("Invalid Lab storage");
+      }
+      return { ...empty, ...saved };
+    } catch (_) {
+      storageReadable = false;
+      storageError = "Не удалось открыть локальный архив Lab. Перезапусти Lab в том же клиенте Telegram. Старый архив не перезаписан.";
+      return empty;
+    }
+  }
+
+  let appStore = loadStore();
+  if (storageError) showReportStatus(storageError);
 
   function getDayRecord(dateKey) {
-    if (!appStore.days[dateKey]) {
+    if (!isRecord(appStore.days[dateKey])) {
       appStore.days[dateKey] = createEmptyDayRecord();
     }
     const rec = appStore.days[dateKey];
-    if (!rec.cycle) {
-      rec.cycle = { isPeriod: false, mood: [], activity: [], digestion: [], symptoms: [] };
+    const defaults = createEmptyDayRecord();
+    rec.tasks = { ...defaults.tasks, ...(isRecord(rec.tasks) ? rec.tasks : {}) };
+    rec.cycle = { ...defaults.cycle, ...(isRecord(rec.cycle) ? rec.cycle : {}) };
+    for (const key of ["mood", "activity", "digestion", "symptoms"]) {
+      if (!Array.isArray(rec.cycle[key])) rec.cycle[key] = [];
     }
-    if (!rec.factors) rec.factors = [];
-    if (rec.physState === undefined) rec.physState = 3;
-    if (rec.mentalState === undefined) rec.mentalState = 3;
-    if (rec.review === undefined) rec.review = "";
+    if (!Array.isArray(rec.customTasks)) rec.customTasks = [];
+    rec.customTasks = rec.customTasks.filter(task => isRecord(task) && typeof task.text === "string");
+    if (!Array.isArray(rec.factors)) rec.factors = [];
+    if (!Number.isFinite(rec.physState)) rec.physState = defaults.physState;
+    if (!Number.isFinite(rec.mentalState)) rec.mentalState = defaults.mentalState;
+    if (!Number.isFinite(rec.sleepHours)) rec.sleepHours = defaults.sleepHours;
+    if (typeof rec.review !== "string") rec.review = defaults.review;
     return rec;
   }
 
   function saveStore() {
-    localStorage.setItem("dottore_lab_store_v3", JSON.stringify(appStore));
+    if (!storageReadable) {
+      showReportStatus(storageError);
+      return false;
+    }
+    try {
+      localStorage.setItem(STORE_KEY, JSON.stringify(appStore));
+      if (storageError) showReportStatus("");
+      storageError = "";
+      return true;
+    } catch (_) {
+      storageError = "Не удалось сохранить изменения на устройстве. Оставь Lab открытым и повтори попытку.";
+      showReportStatus(storageError);
+      return false;
+    }
   }
 
   function calculatePillsStreak(upToDateKey) {
@@ -1425,11 +1473,13 @@
     `;
 
     rec.customTasks.forEach((task, idx) => {
+      const label = document.createElement("span");
+      label.textContent = task.text;
       html += `
         <div class="task-item ${task.done ? 'done' : ''}">
           <div class="task-left" onclick="toggleCustomTask(${idx})">
             <div class="glossy-checkbox">${task.done ? '✓' : ''}</div>
-            <span class="task-title">🧪 ${task.text}</span>
+            <span class="task-title">🧪 ${label.innerHTML}</span>
           </div>
           <button class="mini-low-btn" onclick="removeCustomTask(${idx})">✕</button>
         </div>
@@ -1891,7 +1941,10 @@
     const rec = getDayRecord(selectedDateKey);
     const { percent } = computeDayProgress(rec);
     const keys = getLast7DaysKeys();
-    const avgSleep = (keys.reduce((acc, k) => acc + (getDayRecord(k).sleepHours || 0), 0) / 7).toFixed(1);
+    const recordedSleep = keys.map(k => appStore.days[k]?.sleepHours).filter(hours => Number.isFinite(hours) && hours > 0);
+    const avgSleep = recordedSleep.length
+      ? recordedSleep.reduce((sum, hours) => sum + hours, 0) / recordedSleep.length
+      : null;
 
     const factorLabels = rec.factors.map(fid => {
       const found = FACTOR_OPTIONS.find(x => x.id === fid);
@@ -1922,13 +1975,26 @@
         digestion: rec.cycle.digestion,
         symptoms: rec.cycle.symptoms
       },
-      weekly_avg_sleep: parseFloat(avgSleep)
+      weekly_avg_sleep: avgSleep === null ? null : Number(avgSleep.toFixed(1))
     };
 
-    if (tg && tg.sendData) {
-      tg.sendData(JSON.stringify(payload));
-    } else {
-      alert("Отчет сформирован (внутри Telegram он улетит боту):\n" + JSON.stringify(payload, null, 2));
+    if (!saveStore()) return;
+    if (!tg || typeof tg.sendData !== "function" || tg.platform === "unknown") {
+      showReportStatus("Данные сохранены на устройстве. Для отправки открой Lab кнопкой под полем ввода в чате с ботом.");
+      return;
+    }
+
+    const serialized = JSON.stringify(payload);
+    if (new TextEncoder().encode(serialized).byteLength > 4096) {
+      showReportStatus("Отчёт слишком длинный для Telegram. Сократи заметку или названия задач и повтори отправку. Данные сохранены на устройстве.");
+      return;
+    }
+
+    try {
+      showReportStatus("Отправляю. Подтверждение появится в чате.");
+      tg.sendData(serialized);
+    } catch (_) {
+      showReportStatus("Telegram не принял отчёт. Открой Lab кнопкой в чате с ботом и повтори отправку. Данные сохранены на устройстве.");
     }
   }
 
