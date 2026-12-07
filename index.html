@@ -1113,7 +1113,10 @@
     return new Date(y, m - 1, d);
   }
 
-  const TODAY_KEY = toDateKey(new Date());
+  const TODAY_KEY = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "Europe/Moscow", year: "numeric", month: "2-digit", day: "2-digit"
+  }).format(new Date());
+  const wateringDue = key => parseDateKey(key).getDay() === 1;
   let selectedDateKey = TODAY_KEY;
 
   const DAYS_RU_SHORT = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"];
@@ -1198,7 +1201,7 @@
 
   function createEmptyDayRecord() {
     return {
-      tasks: { pills: false, teeth_am: false, teeth_pm: false, shower: 0 },
+      tasks: { pills: false, teeth_am: false, teeth_pm: false, shower: 0, water_plants: false },
       customTasks: [],
       sleepHours: 7.5,
       physState: 3,
@@ -1393,12 +1396,14 @@
     }, 420);
   }
 
-  function computeDayProgress(rec) {
-    let totalPoints = 4 + rec.customTasks.length;
+  function computeDayProgress(rec, dateKey = selectedDateKey) {
+    const waterDue = wateringDue(dateKey);
+    const totalPoints = 4 + rec.customTasks.length + Number(waterDue);
     let earnedPoints = 0;
     if (rec.tasks.pills) earnedPoints += 1;
     if (rec.tasks.teeth_am) earnedPoints += 1;
     if (rec.tasks.teeth_pm) earnedPoints += 1;
+    if (waterDue && rec.tasks.water_plants) earnedPoints += 1;
     earnedPoints += Number(rec.tasks.shower || 0);
     rec.customTasks.forEach(t => { if (t.done) earnedPoints += 1; });
     const percent = Math.min(100, Math.round((earnedPoints / totalPoints) * 100));
@@ -1472,6 +1477,18 @@
       </div>
     `;
 
+    if (wateringDue(selectedDateKey)) {
+      html += `
+        <div class="task-item ${rec.tasks.water_plants ? 'done' : ''}">
+          <div class="task-left" onclick="toggleTask('water_plants')">
+            <div class="glossy-checkbox">${rec.tasks.water_plants ? '✓' : ''}</div>
+            <span class="task-title">🪴 Полить цветы</span>
+          </div>
+          <span class="streak-badge">+1 балл</span>
+        </div>
+      `;
+    }
+
     rec.customTasks.forEach((task, idx) => {
       const label = document.createElement("span");
       label.textContent = task.text;
@@ -1495,6 +1512,7 @@
   }
 
   function toggleTask(key) {
+    if (key === "water_plants" && !wateringDue(selectedDateKey)) return;
     hapticLight();
     const rec = getDayRecord(selectedDateKey);
     rec.tasks[key] = !rec.tasks[key];
@@ -1961,6 +1979,7 @@
       pills_streak: calculatePillsStreak(selectedDateKey),
       teeth_am: rec.tasks.teeth_am,
       teeth_pm: rec.tasks.teeth_pm,
+      ...(wateringDue(selectedDateKey) ? { water_plants: rec.tasks.water_plants } : {}),
       shower_status: rec.tasks.shower === 1 ? "full" : (rec.tasks.shower === 0.5 ? "minimum" : "none"),
       custom_tasks: rec.customTasks,
       phys_state: rec.physState,
